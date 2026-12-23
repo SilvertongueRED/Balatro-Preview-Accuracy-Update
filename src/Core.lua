@@ -49,22 +49,31 @@ end
 -- SIMULATION UPDATE ADVICE:
 --
 
+DV.PRE.DEBOUNCE = 0.12       -- seconds without further changes before a simulation starts
+DV.PRE.BURST_DEBOUNCE = 0.3  -- same, while the player is clicking in a run (changes less than BURST_WINDOW apart)
+DV.PRE.BURST_WINDOW = 0.8
+DV.PRE.MAX_WAIT = 0.6        -- never wait longer than this after the first change
+
 function DV.PRE.add_update_event(trigger)
    -- Nothing may react to the accuracy engine's own simulated plays:
    if DV.PRE.SB and DV.PRE.SB.active then return end
 
-   local function sim_func()
-      DV.PRE.update_queued = nil
-      DV.PRE.data = DV.PRE.simulate()
-      return true
-   end
    if DV.PRE.enabled() then
       if not G.SETTINGS.DV.manual_preview then
-         -- Several triggers in one go (eg. unhighlighting five cards) only need one simulation,
-         -- which sees the latest state when it runs. The timestamp guards against a cleared queue.
-         if DV.PRE.update_queued and (G.TIMERS.REAL - DV.PRE.update_queued) < 0.5 then return end
-         DV.PRE.update_queued = G.TIMERS.REAL
-         G.E_MANAGER:add_event(Event({trigger = trigger, func = sim_func}))
+         -- A simulation costs around 100 ms or more, so it is debounced: every trigger pushes the
+         -- start back a little, and one simulation runs once the table has been calm for
+         -- DV.PRE.DEBOUNCE seconds (at most DV.PRE.MAX_WAIT after the first trigger). Clicking
+         -- several cards quickly then costs one simulation instead of one per click.
+         -- This is a plain timestamp checked once per frame in Game:update (see below) and not a
+         -- chain of events: other mods replace the event manager, and events that queue more
+         -- events from inside an event can multiply there.
+         local now = G.TIMERS.REAL
+         DV.PRE.sim_first = DV.PRE.sim_first or now
+         -- A quick run of clicks waits a little longer, so the whole run costs one simulation
+         -- instead of one per click.
+         local quick = DV.PRE.sim_last_change and (now - DV.PRE.sim_last_change) < DV.PRE.BURST_WINDOW
+         DV.PRE.sim_last_change = now
+         DV.PRE.sim_due = now + (quick and DV.PRE.BURST_DEBOUNCE or DV.PRE.DEBOUNCE)
       else
          if DV.PRE.previewing then
             -- Replace score preview with button:
@@ -121,17 +130,22 @@ function DV.PRE.update_on_card_order_change(cardarea)
    then return end
    -- Important not to update on G.STATES.HAND_PLAYED, because it would reset the preview text!
 
-   local prev_order = nil
    if cardarea.config.type == 'joker'
       and cardarea.cards[1].ability.set == 'Joker'                                 -- The consumables cardarea also has type 'joker' so must verify by checking first card.
       and not (cardarea.cards[1].edition and cardarea.cards[1].edition.mp_phantom) -- The Multiplayer mod has a special joker area that will cause lag here
    then
-      prev_order = DV.PRE.joker_order
+      -- tracked below
    elseif cardarea.config.type == 'hand' then
-      prev_order = DV.PRE.hand_order
+      -- tracked below
    else
       return
    end
+
+   -- Every card area keeps its own stored order. Sharing one table between all joker-type areas made
+   -- two such areas (eg. the main jokers and a mod's extra joker holder) overwrite each other's order
+   -- every frame, so a simulation was queued again and again while cards were selected.
+   DV.PRE.area_orders = DV.PRE.area_orders or setmetatable({}, {__mode = "k"})
+   local prev_order = DV.PRE.area_orders[cardarea] or {}
 
    -- Go through stored card IDs and check against current card IDs, in-order.
    -- If any mismatch occurs, toggle flag and update name for next time.
@@ -147,11 +161,7 @@ function DV.PRE.update_on_card_order_change(cardarea)
    end
 
    if should_update then
-      if cardarea.config.type == 'joker' or cardarea.cards[1].ability.set == 'Joker' then
-         DV.PRE.joker_order = prev_order
-      elseif cardarea.config.type == 'hand' then
-         DV.PRE.hand_order = prev_order
-      end
+      DV.PRE.area_orders[cardarea] = prev_order
 
       DV.PRE.add_update_event("immediate")
    end
@@ -330,6 +340,17 @@ end
 local orig_game_update = Game.update
 function Game:update(dt)
    orig_game_update(self, dt)
+
+   -- Run the debounced simulation when it is due (see DV.PRE.add_update_event):
+   if DV.PRE.sim_due and not (DV.PRE.SB and DV.PRE.SB.active) then
+      local t = G.TIMERS.REAL
+      if t >= DV.PRE.sim_due or (t - DV.PRE.sim_first) >= DV.PRE.MAX_WAIT then
+         DV.PRE.sim_due, DV.PRE.sim_first = nil, nil
+         if DV.PRE.enabled() and not G.SETTINGS.DV.manual_preview then
+            DV.PRE.data = DV.PRE.simulate()
+         end
+      end
+   end
 
    if DV.PRE.delay.active and G.TIMERS.REAL > DV.PRE.delay.start + G.SETTINGS.DV.delay_length then
       DV.PRE.show_preview()
