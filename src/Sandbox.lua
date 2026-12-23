@@ -38,6 +38,7 @@ SB.MAX_PASSES    = 80     -- Max passes over the private event queue per simulat
 SB.TIME_BUDGET   = 0.5    -- Seconds one simulated play may take before it is abandoned.
 SB.TIME_WARP     = 1000   -- Seconds added to every game timer per pass, so delayed events fire.
 SB.MAX_RESUMES   = 5000   -- Max times scoring coroutines (Talisman, futil, ...) are resumed to completion.
+SB.skip_pile_destroy = true -- Do not ask deck and discard pile cards whether they are destroyed (see install).
 
 SB.active    = false
 SB.disabled  = nil   -- Set to a reason string if the engine switched itself off for the session.
@@ -392,6 +393,20 @@ local function install(st, mode)
    for _, f in ipairs(SB.stub_fields) do
       local tbl = rawget(_G, f[1])
       if type(tbl) == "table" and type(tbl[f[2]]) == "function" then stub(st, tbl, f[2], noop) end
+   end
+
+   -- Steamodded asks every card in every evaluated area whether it is destroyed after scoring. Mods
+   -- that make the deck and discard pile evaluated (cardareas.deck / .discard) turn that into one
+   -- full pass over every playing card per card in those piles, which is most of the cost of a
+   -- simulated play. Destroying a card happens after the score is final, so only the played and held
+   -- cards are asked here. (SB.skip_pile_destroy = false puts the full behaviour back.)
+   local real_destroy = SMODS and SMODS.calculate_destroying_cards
+   if SB.skip_pile_destroy and type(real_destroy) == "function" then
+      stub(st, SMODS, "calculate_destroying_cards", function(context, ...)
+         local area = type(context) == "table" and context.cardarea or nil
+         if area == G.deck or area == G.discard then return end
+         return real_destroy(context, ...)
+      end)
    end
 
    -- Settings of other mods that must not apply to a synchronous replay:
